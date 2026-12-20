@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""SciPic curated public website exporter.
+
+Reads from production via Supabase REST using a server-only service-role key.
+Copies only explicitly approved/selected original SciPic image bytes. No database writes.
+Never serves private storage links, service keys, or unapproved articles.
+
+Usage:
+  SUPABASE_URL=https://...supabase.co SUPABASE_SERVICE_ROLE_KEY=... python scripts/publish.py --bootstrap
+  SUPABASE_URL=... SUPABASE_SERVICE_ROLE_KEY=... python scripts/publish.py --weekly
+  python scripts/publish.py --verify
+"""
+import argparse
+from datetime import datetime, timezone, timedelta
+import hashlib
+import html
+import json
+import os
+from pathlib import Path
+import re
+import sys
+from urllib.parse import quote
+
+import requests
+from bs4 import BeautifulSoup
+from PIL import Image
+
+ROOT=Path(__file__).resolve().parents[1]
+DATA=ROOT/'content.json'
+LOG=ROOT/'featured_publication_log.json'
+ART=ROOT/'assets'/'featured'
+ART.mkdir(parents=True,exist_ok=True)
+CATEGORY_ORDER=['space-astronomy','physics','biology','health-medicine','earth-climate','technology-ai','archaeology-history','chemistry-materials']
+CAT_NAME={'space-astronomy':'Space & Astronomy','physics':'Physics','biology':'Biology','health-medicine':'Health & Medicine','earth-climate':'Earth & Climate','technology-ai':'Technology & AI','archaeology-history':'Archaeology & History','chemistry-materials':'Chemistry & Materials'}
+
+class Supabase:
+    def __init__(self):
+        self.base=os.getenv('SUPABASE_URL','').rstrip('/')
+        self.key=os.getenv('SUPABASE_SERVICE_ROLE_KEY','')
+        if not self.base.startswith('https://') or not self.key:
+            raise RuntimeError('Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY securely in environment; do not commit secrets.')
+        self.session=requests.Session()
+        self.session.headers.update({'apikey':self.key,'Authorization':'Bearer '+self.key})
+    def rows(self,table,params):
+        r=self.session.get(f'{self.base}/rest/v1/{table}',params=params,timeout=60)
+        r.raise_for_status()
+        return r.json()
+    def original_image(self,storage_path):
+        # This uses a privileged authenticated storage GET ONLY, never a public object URL.
+        uri=f'{self.base}/storage/v1/object/authenticated/scipic-images/{quote(storage_path,safe="/")}'
+        r=self.session.get(uri,timeout=100)
+        r.raise_for_status()
+        return r.content
+
+def stories():return json.loads(DATA.read_text(encoding='utf-8'))
+def save_stories(rows):DATA.write_text(json.dumps(rows,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
+def slugify(value):
+    import unicodedata
+    value=unicodedata.normalize('NFKD',value).encode('ascii','ignore').decode('ascii').lower()
+    return re.sub(r'-+','-',re.sub(r'[^a-z0-9]+','-',value)).strip('-')[:92]
+def date_as_string(v):return str(v or '')[:10]
+def score_0_10(v):
+    try:return float(v or 0)
+    except (ValueError,TypeError):return 0.
+def text_para(parent,container,text):
+    for item in re.split(r'\n\s*\n',str(text or '')):
+        if item.strip():
+            p=container.new_tag('p');p.string=item.strip();parent.append(p)
+
+def replace_story_page(story, editorial, sources):
+    path=ROOT/'stories'/story['path']
+    if path.exists():soup=BeautifulSoup(path.read_text(encoding='utf-8'),'html.parser')
+    else:
+        sample=next((ROOT/'stories').glob('*.html'))
+        soup=BeautifulSoup(sample.read_text(encoding='utf-8'),'html.parser')
+    header=soup.select_one('.article-hero')
+    if header:
+        header.select_one('.eyebrow').string=story['category']
+        header.select_one('h1').string=story['title']
+        line=header.select_one('.label-line')
+        if line:line.clear();line.append(f"{story.get('date','')}  ·  {story.get('confidence','Unknown')} confidence")
+    image=soup.select_one('img.article-visual')
+    if image:
+        image['src']='../'+story['original_image_path']
+        image['alt']=editorial.get('image_alt_text') or f"Original SciPic illustration for: {story['title']}"
+        image.attrs.pop('onerror',None)
+        image.attrs.pop('data-fallback',None)
+    caption=image.find_next_sibling('p') if image else None
+    if caption and 'small-print' in caption.get('class',[]):
+        caption.string='Original SciPic artwork · native proportions · no website text overlay.'
+    article=soup.select_one('article.article')
+    for sect in list(article.select('section.article-section')):sect.decompose()
+    # Remove old staging caveats, keeping the Premium CTA.
+    for note in article.select('p.small-print'):
+        if 'condensed' in note.get_text().lower() or 'staging' in note.get_text().lower() or 'Selected from SciPic' in note.get_text():note.decompose()
+    download=article.select_one('.download')
+    section_data=[('Full summary',editorial.get('long_summary') or editorial.get('summary') or editorial.get('short_summary')),
+      ('Why it matters',editorial.get('why_it_matters')),
+      ('Limits & uncertainties',editorial.get('limits_uncertainties')),
+      ('Confidence & reliability',editorial.get('confidence_explanation'))]
+    for title,content in section_data:
+        if not str(content or '').strip():continue
+        sec=soup.new_tag('section',attrs={'class':'article-section'+(' limit' if title=='Limits & uncertainties' else '')})
+        h=soup.new_tag('h2');h.string=title;sec.append(h)
+        text_para(sec,soup,content)
+        if download:download.insert_before(sec)
+        else:article.append(sec)
+    if sources or story.get('url'):
+        sec=soup.new_tag('section',attrs={'class':'article-section'})
+        h=soup.new_tag('h2');h.string='Evidence & sources';sec.append(h)
+        links=[(src.get('title') or src.get('source_name') or 'Scientific source',src.get('source_url')) for src in sources if src.get('source_url','').startswith('https://')]
+        if story.get('url','').startswith('https://') and story['url'] not in [l[1] for l in links]:links.insert(0,('Primary research',story['url']))
+        for name,url in links:
+            p=soup.new_tag('p');a=soup.new_tag('a',href=url,target='_blank',rel='noopener noreferrer');a.string=name+' ↗';p.append(a);sec.append(p)
+        if download:download.insert_before(sec)
+        else:article.append(sec)
+    if soup.title:soup.title.string=story['title']+' | SciPic'
+    # A per-article abstract helps social previews without inventing claims.
+    description=(editorial.get('short_summary') or '')[:155]
+    tag=soup.find('meta',attrs={'name':'description'})
+    if tag:tag['content']=description
+    path.write_text(str(soup),encoding='utf-8')
+
+def refresh_card(story):
+    page=ROOT/'discover'/'index.html'
+    soup=BeautifulSoup(page.read_text(encoding='utf-8'),'html.parser')
+    matching=soup.find('a',href='../stories/'+story['path'])
+    if not matching:
+        cards=soup.select_one('.story-grid')
+        if not cards:raise RuntimeError('Could not find .story-grid')
+        matching=soup.new_tag('a',href='../stories/'+story['path'])
+        matching['class']=['story-card']
+        matching['data-category']=story['slug']
+        matching['data-search']=(story['title']+' '+story['category']).lower()
+        cover=soup.new_tag('div',attrs={'class':'cover'})
+        image=soup.new_tag('img',loading='lazy')
+        cover.append(image);matching.append(cover)
+        info=soup.new_tag('div',attrs={'class':'info'})
+        span=soup.new_tag('span',attrs={'class':'tag'});span.string=story['category'];info.append(span)
+        h=soup.new_tag('h3');h.string=story['title'];info.append(h)
+        span=soup.new_tag('span',attrs={'class':'bottom'});span.string=f"{story['date']} · {story['confidence']} confidence";info.append(span)
+        matching.append(info);cards.append(matching)
+    cover=matching.select_one('.cover img')
+    if cover:
+        cover['src']='../'+story['original_image_path'];cover['alt']=story['title']
+        cover.attrs.pop('onerror',None);cover.attrs.pop('data-fallback',None)
+        cover['loading']='lazy'
+    page.write_text(str(soup),encoding='utf-8')
+
+def load_exact(supabase,entry):
+    found=supabase.rows('articles',{'id':f"eq.{entry['id']}",'status':'eq.published','select':'id,category_id,importance_score,confidence_score,confidence_level,peer_reviewed,image_path,scipic_title,surfaced_at,primary_research_url,published_in_app_at'})
+    if len(found)!=1:raise RuntimeError(f"Missing published source article {entry['id']}")
+    a=found[0]
+    if not a['image_path']:raise RuntimeError(f"No original image {entry['id']}")
+    trans=supabase.rows('article_translations',{'article_id':f"eq.{entry['id']}",'language_code':'eq.en','select':'scipic_title,short_summary,long_summary,summary,why_it_matters,limits_uncertainties,confidence_explanation,image_alt_text'})
+    if len(trans)!=1:raise RuntimeError(f"Missing English editorial {entry['id']}")
+    tr=trans[0]
+    for field in ('long_summary','why_it_matters','limits_uncertainties'):
+        if not tr.get(field):raise RuntimeError(f"Missing {field}: {entry['id']}")
+    refs=supabase.rows('article_sources',{'article_id':f"eq.{entry['id']}",'select':'source_name,title,source_url,citation_role,sort_order','order':'sort_order.asc'})
+    return a,tr,refs
+
+def export_entry(supabase,story):
+    a,tr,refs=load_exact(supabase,story)
+    if str(a['image_path']).lstrip('/')!=story.get('original_storage_path',a['image_path']):
+        raise RuntimeError(f"Original image changed unexpectedly for {story['id']}; manual review needed")
+    image_bytes=supabase.original_image(a['image_path'])
+    dest=ROOT/story['original_image_path'];dest.parent.mkdir(parents=True,exist_ok=True)
+    # Keep exact original file bytes; no resizing, recompression, title, logo or crop.
+    temp=dest.with_suffix('.tmp');temp.write_bytes(image_bytes)
+    try:
+        with Image.open(temp) as im:
+            width,height=im.size; im.verify()
+    except Exception:
+        temp.unlink(missing_ok=True);raise
+    if width < 300 or height < 300:
+        temp.unlink(missing_ok=True);raise RuntimeError('Original artwork unexpectedly small')
+    temp.replace(dest)
+    story.update(title=tr.get('scipic_title') or story['title'],short=tr.get('short_summary') or '',why=tr.get('why_it_matters') or '',limits=tr.get('limits_uncertainties') or '',long=tr.get('long_summary') or '',confidence=(a.get('confidence_level') or story.get('confidence') or '').capitalize(),date=date_as_string(a.get('published_in_app_at') or a.get('surfaced_at')))
+    story['original_image_dimensions']=[width,height]
+    story['original_sha256']=hashlib.sha256(image_bytes).hexdigest()
+    story['exact_editorial_export']=True
+    story['image_bytes_unmodified']=True
+    replace_story_page(story,tr,refs)
+    refresh_card(story)
+    print(f"EXPORTED {story['category']}: {story['title'][:70]} | original {width}x{height} | {len(image_bytes):,} bytes")
+
+def get_log():return json.loads(LOG.read_text()) if LOG.exists() else {'publications':[]}
+def record_log(log,story,week):
+    if any(x.get('article_id')==story['id'] for x in log['publications']):return
+    log['publications'].append({'article_id':story['id'],'week':week,'category':story['slug'],'title':story['title']})
+
+def bootstrap(supabase):
+    data=stories();log=get_log()
+    for s in data:
+        export_entry(supabase,s)
+        record_log(log,s,'initial')
+    save_stories(data);LOG.write_text(json.dumps(log,indent=2,ensure_ascii=False)+'\n')
+    print('16 historical articles exported successfully. No DB, subscription or DNS changes.')
+
+def weekly(supabase):
+    data=stories();log=get_log()
+    if any(not (ROOT/s['original_image_path']).exists() or not s.get('exact_editorial_export') for s in data):
+        raise RuntimeError('Run --bootstrap and --verify before enabling weekly publication')
+    day=datetime.now(timezone.utc)
+    iso_year,iso_week,_=day.isocalendar()
+    week=f'{iso_year}-W{iso_week:02d}'
+    if any(x['week']==week for x in log['publications']):
+        print('Week already published:',week);return
+    prior={s['id'] for s in data}|{x['article_id'] for x in log['publications']}
+    categories={c['id']:c['slug'] for c in supabase.rows('categories',{'select':'id,slug'})}
+    recent_cutoff=(day-timedelta(days=42)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    eligible=supabase.rows('articles',{'select':'id,category_id,importance_score,confidence_score,confidence_level,peer_reviewed,image_path,published_in_app_at,surfaced_at,primary_research_url','status':'eq.published','published_in_app_at':f'gte.{recent_cutoff}','order':'published_in_app_at.desc','limit':300})
+    counts={c:0 for c in CATEGORY_ORDER}
+    for record in log['publications'][-8:]:
+        category=record.get('category')
+        if category in counts:counts[category]+=1
+    scored=[]
+    for a in eligible:
+        slug=categories.get(a['category_id'])
+        if not slug or a['id'] in prior or not a.get('image_path') or not a.get('primary_research_url'):continue
+        if score_0_10(a.get('importance_score'))<8 or score_0_10(a.get('confidence_score'))<7.8:continue
+        significance=score_0_10(a.get('importance_score'))
+        reliability=score_0_10(a.get('confidence_score'))
+        # Visual impact and public appeal remain subject to editorial/image QA before public deployment.
+        base=.55*significance+.25*reliability+.20*(10-counts.get(slug,0)*2)
+        scored.append((base,a,slug))
+    # Category fairness is a hard priority: choose the least-recently-featured category
+    # before maximizing editorial score within that category.
+    scored.sort(key=lambda x:(counts.get(x[2],0),-x[0],x[1].get('published_in_app_at') or ''))
+    for _,a,slug in scored[:35]:
+        trans=supabase.rows('article_translations',{'article_id':f"eq.{a['id']}",'language_code':'eq.en','select':'scipic_title,short_summary,long_summary,why_it_matters,limits_uncertainties,confidence_explanation,image_alt_text'})
+        if not trans:continue
+        tr=trans[0]
+        if not all(len(tr.get(k,'') or '')>=100 for k in ('long_summary','why_it_matters','limits_uncertainties')):continue
+        title=tr['scipic_title']
+        if not title:continue
+        name=slugify(title)+'.html'
+        if (ROOT/'stories'/name).exists():continue
+        s=dict(id=a['id'],slug=slug,category=CAT_NAME[slug],title=title,date=date_as_string(a.get('published_in_app_at')),importance=score_0_10(a.get('importance_score')),confidence=(a.get('confidence_level') or 'Medium').capitalize(),peer_reviewed=a.get('peer_reviewed'),source='Scientific research',url=a['primary_research_url'],short='',why='',limits='',path=name,image='assets/cat-'+slug+'.webp',original_image_path='assets/featured/'+a['id']+'.webp',original_storage_path=a['image_path'])
+        try:export_entry(supabase,s)
+        except Exception as e:
+            print('Skipping candidate with export error:',a['id'],str(e),file=sys.stderr)
+            continue
+        data.insert(0,s);record_log(log,s,week);save_stories(data)
+        LOG.write_text(json.dumps(log,indent=2,ensure_ascii=False)+'\n')
+        print('Published exactly one featured SciPic for',week)
+        return
+    raise RuntimeError('No candidate passed quality checks; do not force a weak publication. Retry after editorial review.')
+
+def verify():
+    data=stories();issues=[]
+    for s in data:
+        img=ROOT/s['original_image_path']
+        if not img.is_file():issues.append('Missing original image: '+s['title'])
+        else:
+            with Image.open(img) as im:
+                actual=list(im.size)
+            if actual!=s.get('original_image_dimensions'):issues.append('Dimension mismatch: '+s['title'])
+            if hashlib.sha256(img.read_bytes()).hexdigest()!=s.get('original_sha256'):issues.append('Original bytes changed: '+s['title'])
+        if not s.get('exact_editorial_export'):issues.append('Condensed story awaiting editorial export: '+s['title'])
+        if not (ROOT/'stories'/s['path']).exists():issues.append('Missing story page: '+s['title'])
+    print(f'{len(data)} selected stories; {len(issues)} issues')
+    for issue in issues:print(' - '+issue)
+    if issues:raise SystemExit(1)
+
+if __name__=='__main__':
+    parser=argparse.ArgumentParser()
+    mode=parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--bootstrap',action='store_true',help='Import original image and full editorial for every selected story')
+    mode.add_argument('--weekly',action='store_true',help='Publish one new, balanced, quality-checked featured story')
+    mode.add_argument('--verify',action='store_true',help='Verify all original imagery and full editorial export')
+    args=parser.parse_args()
+    if args.verify:verify()
+    elif args.bootstrap:bootstrap(Supabase())
+    elif args.weekly:weekly(Supabase())
