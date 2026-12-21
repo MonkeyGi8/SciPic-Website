@@ -34,3 +34,6 @@
 .source-article{display:block;margin-top:5px;color:#a6b9d4;font-size:13px}
 .story-grid .story-card{animation:enter .4s ease both}
 .article-loading{color:#9bb7d6}
+
+/* Respect category and search filtering for static and dynamically added SciPics. */
+.story-grid .story-card[hidden]{display:none!important}
